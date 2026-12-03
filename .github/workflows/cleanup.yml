@@ -1,0 +1,91 @@
+name: Container Cleanup
+
+on:
+  workflow_run:
+    workflows: ["Build and Push Docker Image"]
+    types: [completed]
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: container-cleanup
+  cancel-in-progress: false
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep only the latest multi-arch container image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PKG: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+
+          REPO_LC=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          PKG_LC=$(echo "$PKG" | tr '[:upper:]' '[:lower:]')
+
+          TOKEN=$(curl -fsSL -u "x-access-token:${GH_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${REPO_LC}:pull" | jq -r '.token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "Could not obtain GHCR token; skipping cleanup."
+            exit 0
+          fi
+
+          HEADERS_FILE=$(mktemp)
+          MANIFEST_JSON=$(curl -fsSL -D "$HEADERS_FILE" \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/${REPO_LC}/manifests/latest" || true)
+
+          INDEX_DIGEST=$(grep -i '^docker-content-digest:' "$HEADERS_FILE" | awk '{print $2}' | tr -d '\r\n' || true)
+          rm -f "$HEADERS_FILE"
+
+          if [ -z "$INDEX_DIGEST" ]; then
+            echo "No :latest manifest found in ghcr.io/${REPO_LC}; skipping cleanup."
+            exit 0
+          fi
+
+          CHILD_DIGESTS=$(echo "$MANIFEST_JSON" | jq -r '.manifests[]?.digest // empty')
+          KEEP_DIGESTS=$(printf "%s\n%s\n" "$INDEX_DIGEST" "$CHILD_DIGESTS" | awk 'NF' | sort -u)
+
+          echo "Preserving digests for :latest:"
+          echo "$KEEP_DIGESTS"
+
+          API_BASE="https://api.github.com/user/packages/container/${PKG_LC}/versions"
+          VERSIONS=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API_BASE}?per_page=100" 2>/dev/null || true)
+
+          if [ -z "$VERSIONS" ] || [ "$(echo "$VERSIONS" | jq -r 'type')" != "array" ]; then
+            API_BASE="https://api.github.com/orgs/${OWNER}/packages/container/${PKG_LC}/versions"
+            VERSIONS=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API_BASE}?per_page=100")
+          fi
+
+          DELETED=0
+          while IFS=$'\t' read -r ID DIGEST; do
+            [ -z "$ID" ] && continue
+            if echo "$KEEP_DIGESTS" | grep -qxF "$DIGEST"; then
+              echo "Keeping version ${ID} (${DIGEST})"
+            else
+              echo "Deleting stale version ${ID} (${DIGEST})"
+              curl -fsSL -X DELETE \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "${API_BASE}/${ID}"
+              DELETED=$((DELETED + 1))
+            fi
+          done < <(echo "$VERSIONS" | jq -r '.[] | [.id, .name] | @tsv')
+
+          echo "Cleanup complete. Deleted ${DELETED} old package version(s)."

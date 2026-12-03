@@ -3,18 +3,25 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+)
+
+var (
+	cfAPIBaseURL = "https://api.cloudflare.com/client/v4"
+	cfHTTPClient = &http.Client{Timeout: 15 * time.Second}
 )
 
 // Cloudflare API response types
@@ -24,9 +31,15 @@ type cfZone struct {
 	Status string `json:"status"`
 }
 
+type cfAPIError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
 type cfZonesResponse struct {
-	Success bool     `json:"success"`
-	Result  []cfZone `json:"result"`
+	Success bool         `json:"success"`
+	Errors  []cfAPIError `json:"errors"`
+	Result  []cfZone     `json:"result"`
 }
 
 type cfDNSRecord struct {
@@ -40,7 +53,13 @@ type cfDNSRecord struct {
 
 type cfDNSResponse struct {
 	Success bool          `json:"success"`
+	Errors  []cfAPIError  `json:"errors"`
 	Result  []cfDNSRecord `json:"result"`
+}
+
+type cfDNSWriteResponse struct {
+	Success bool         `json:"success"`
+	Errors  []cfAPIError `json:"errors"`
 }
 
 type cfDNSUpdateRequest struct {
@@ -52,14 +71,14 @@ type cfDNSUpdateRequest struct {
 }
 
 // holds the values from the url request
-type request struct {
+type updateRequest struct {
 	AppKey string `json:"key"`
 	IPv4   string `json:"ipv4,omitempty"`
 	IPv6   string `json:"ipv6,omitempty"`
 }
 
 // holds the response values
-type reponse struct {
+type apiResponse struct {
 	Status  string `json:"status"`
 	Message string `json:"message"`
 }
@@ -71,6 +90,7 @@ type config struct {
 	zone   string
 	zoneID string
 	record string
+	port   string
 }
 
 // holds current status
@@ -82,39 +102,43 @@ type status struct {
 	mu          sync.RWMutex
 }
 
-// handle init before server start
-func init() {
+func main() {
+	healthCheck := flag.Bool("health-check", false, "Run health check")
+	flag.Parse()
 
-	//skip init for health check
-	if len(os.Args) > 1 && os.Args[1] == "-health-check" {
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+
+	if *healthCheck {
+		runHealthCheck(port)
 		return
 	}
 
 	log.Printf("Initializing server...")
 
-	config, err := loadConfig()
+	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	// Look up Zone ID
-	zoneID, err := getZoneID(config.apiKey, config.zone)
+	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	zoneID, err := getZoneID(initCtx, cfg.apiKey, cfg.zone)
 	if err != nil {
+		initCancel()
 		log.Fatalf("Failed to get Zone ID: %v", err)
 	}
+	cfg.zoneID = zoneID
 
-	// set correct zoneID
-	config.zoneID = zoneID
+	st := &status{}
 
-	// Initialize status
-	status := &status{}
-
-	// Get current DNS records, only log IPv4 and IPv6 if available
-	ipv4, ipv6, err := getCurrentDNSRecords(config.apiKey, config.zoneID, config.record)
+	ipv4, ipv6, err := getCurrentDNSRecords(initCtx, cfg.apiKey, cfg.zoneID, cfg.record)
+	initCancel()
 	if err != nil {
 		log.Printf("Warning: Failed to get current DNS records: %v", err)
 	} else {
-		status.Update(ipv4, ipv6, "initialized")
+		st.Update(ipv4, ipv6, "initialized")
 		var ips []string
 		if ipv4 != "" {
 			ips = append(ips, fmt.Sprintf("IPv4: %s", ipv4))
@@ -122,47 +146,29 @@ func init() {
 		if ipv6 != "" {
 			ips = append(ips, fmt.Sprintf("IPv6: %s", ipv6))
 		}
-		log.Printf("Current DNS records - %s", strings.Join(ips, ", "))
+		if len(ips) > 0 {
+			log.Printf("Current DNS records - %s", strings.Join(ips, ", "))
+		}
 	}
 
-	log.Printf("Configured for %s", config.record)
+	log.Printf("Configured for %s", cfg.record)
 
-	// Update handler registrations
-	http.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		statusHandler(w, status)
-	})
-
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		rootHandler(w, r, config, status)
-	})
-}
-
-func main() {
-
-	// Parse command line flags
-	healthCheck := flag.Bool("health-check", false, "Run health check")
-	flag.Parse()
-
-	// run heathcheck
-	if *healthCheck {
-		runHealthCheck()
-	}
-
-	// setup server
 	srv := &http.Server{
-		Addr:    ":8080",
-		Handler: http.DefaultServeMux,
+		Addr:              ":" + cfg.port,
+		Handler:           newRouter(cfg, st),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	// Start the server in a goroutine
 	go func() {
-		log.Printf("Server is ready to handle requests at :8080")
-		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		log.Printf("Server is ready to handle requests at :%s", cfg.port)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server error: %v", err)
 		}
 	}()
 
-	// Shutdown handling
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
@@ -178,53 +184,74 @@ func main() {
 	log.Printf("Server shutdown completed")
 }
 
-// helth check against the server as native go instead of using curl
-func runHealthCheck() {
+func newRouter(cfg *config, st *status) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+		statusHandler(w, st)
+	})
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		rootHandler(w, r, cfg, st)
+	})
 
-	resp, err := http.Get("http://localhost:8080/status")
-	if err != nil || resp.StatusCode != http.StatusOK {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// health check against the server as native go instead of using curl
+func runHealthCheck(port string) {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/status")
+	if err != nil {
 		log.Fatalf("Health check failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Fatalf("Health check failed: unexpected status %s", resp.Status)
 	}
 	os.Exit(0)
 }
 
 // Update status struct with new values
-func (s *status) Update(ipv4, ipv6 string, status string) {
-
-	// lock struct
+func (s *status) Update(ipv4, ipv6, state string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// update time
-	s.LastUpdated = time.Now()
-
-	// update IPs
+	s.LastUpdated = time.Now().UTC()
 	if ipv4 != "" {
 		s.IPv4 = ipv4
 	}
 	if ipv6 != "" {
 		s.IPv6 = ipv6
 	}
-
-	// update status
-	s.Status = status
+	s.Status = state
 }
 
 // use provided Zone to get the Zone ID
-func getZoneID(apiKey, zoneName string) (string, error) {
-
-	req, err := http.NewRequest("GET", "https://api.cloudflare.com/client/v4/zones", nil)
+func getZoneID(ctx context.Context, apiKey, zoneName string) (string, error) {
+	endpoint := fmt.Sprintf("%s/zones?name=%s", cfAPIBaseURL, url.QueryEscape(zoneName))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
-
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cfHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("failed to list zones: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("zones API returned status %s", resp.Status)
+	}
 
 	var zones cfZonesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&zones); err != nil {
@@ -232,11 +259,11 @@ func getZoneID(apiKey, zoneName string) (string, error) {
 	}
 
 	if !zones.Success {
-		return "", fmt.Errorf("API request failed")
+		return "", fmt.Errorf("cloudflare zones API request failed")
 	}
 
 	for _, zone := range zones.Result {
-		if zone.Name == zoneName {
+		if strings.EqualFold(zone.Name, zoneName) {
 			return zone.ID, nil
 		}
 	}
@@ -245,27 +272,30 @@ func getZoneID(apiKey, zoneName string) (string, error) {
 
 // load configuration from envs
 func loadConfig() (*config, error) {
-
-	config := &config{
-		appKey: os.Getenv("APP_KEY"),
-		apiKey: os.Getenv("CF_API_KEY"),
-		zone:   os.Getenv("CF_ZONE"),
-		record: os.Getenv("CF_RECORD"),
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
 	}
 
-	// Validate required fields
-	var missingVars []string
+	cfg := &config{
+		appKey: strings.TrimSpace(os.Getenv("APP_KEY")),
+		apiKey: strings.TrimSpace(os.Getenv("CF_API_KEY")),
+		zone:   strings.TrimSpace(os.Getenv("CF_ZONE")),
+		record: strings.TrimSpace(os.Getenv("CF_RECORD")),
+		port:   port,
+	}
 
-	if config.appKey == "" {
+	var missingVars []string
+	if cfg.appKey == "" {
 		missingVars = append(missingVars, "APP_KEY")
 	}
-	if config.apiKey == "" {
+	if cfg.apiKey == "" {
 		missingVars = append(missingVars, "CF_API_KEY")
 	}
-	if config.zone == "" {
+	if cfg.zone == "" {
 		missingVars = append(missingVars, "CF_ZONE")
 	}
-	if config.record == "" {
+	if cfg.record == "" {
 		missingVars = append(missingVars, "CF_RECORD")
 	}
 
@@ -273,32 +303,40 @@ func loadConfig() (*config, error) {
 		return nil, fmt.Errorf("missing required environment variables: %s", strings.Join(missingVars, ", "))
 	}
 
-	return config, nil
+	return cfg, nil
 }
 
 // actual update of the DNS record
-func updateDNSRecord(apiKey, zoneID, recordName, ipAddr, recordType string) error {
+func updateDNSRecord(ctx context.Context, apiKey, zoneID, recordName, ipAddr, recordType string) (bool, error) {
+	listURL := fmt.Sprintf("%s/zones/%s/dns_records?type=%s&name=%s",
+		cfAPIBaseURL,
+		url.PathEscape(zoneID),
+		url.QueryEscape(recordType),
+		url.QueryEscape(recordName),
+	)
 
-	// First get existing records
-	listURL := fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records?type=%s&name=%s",
-		zoneID, recordType, recordName)
-
-	req, err := http.NewRequest("GET", listURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
-
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cfHTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to list DNS records: %w", err)
+		return false, fmt.Errorf("failed to list DNS records: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		return false, fmt.Errorf("list DNS records failed with status: %s", resp.Status)
+	}
+
 	var records cfDNSResponse
 	if err := json.NewDecoder(resp.Body).Decode(&records); err != nil {
-		return fmt.Errorf("failed to decode DNS response: %w", err)
+		return false, fmt.Errorf("failed to decode DNS response: %w", err)
+	}
+	if !records.Success {
+		return false, fmt.Errorf("cloudflare list DNS records failed")
 	}
 
 	updateData := cfDNSUpdateRequest{
@@ -309,173 +347,197 @@ func updateDNSRecord(apiKey, zoneID, recordName, ipAddr, recordType string) erro
 		Proxied: false,
 	}
 
-	var url string
+	var endpoint string
 	var method string
 
 	if len(records.Result) == 0 {
-		// Create new record
-		url = fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records", zoneID)
-		method = "POST"
+		endpoint = fmt.Sprintf("%s/zones/%s/dns_records", cfAPIBaseURL, url.PathEscape(zoneID))
+		method = http.MethodPost
 	} else {
-		// Update existing record
-		url = fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records/%s",
-			zoneID, records.Result[0].ID)
-		method = "PUT"
+		existing := records.Result[0]
+		if existing.Content == ipAddr {
+			return false, nil
+		}
+		if existing.TTL > 0 {
+			updateData.TTL = existing.TTL
+		}
+		updateData.Proxied = existing.Proxied
+		endpoint = fmt.Sprintf("%s/zones/%s/dns_records/%s",
+			cfAPIBaseURL,
+			url.PathEscape(zoneID),
+			url.PathEscape(existing.ID),
+		)
+		method = http.MethodPut
 	}
 
 	jsonData, err := json.Marshal(updateData)
 	if err != nil {
-		return fmt.Errorf("failed to marshal update data: %w", err)
+		return false, fmt.Errorf("failed to marshal update data: %w", err)
 	}
 
-	req, err = http.NewRequest(method, url, bytes.NewBuffer(jsonData))
+	writeReq, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(jsonData))
 	if err != nil {
-		return err
+		return false, err
 	}
+	writeReq.Header.Set("Authorization", "Bearer "+apiKey)
+	writeReq.Header.Set("Content-Type", "application/json")
 
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err = http.DefaultClient.Do(req)
+	writeResp, err := cfHTTPClient.Do(writeReq)
 	if err != nil {
-		return fmt.Errorf("failed to %s DNS record: %w", strings.ToLower(method), err)
+		return false, fmt.Errorf("failed to %s DNS record: %w", strings.ToLower(method), err)
 	}
-	defer resp.Body.Close()
+	defer writeResp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("API request failed with status: %s", resp.Status)
+	if writeResp.StatusCode >= 400 {
+		return false, fmt.Errorf("API request failed with status: %s", writeResp.Status)
 	}
 
-	return nil
+	var cfRes cfDNSWriteResponse
+	if err := json.NewDecoder(writeResp.Body).Decode(&cfRes); err == nil && !cfRes.Success {
+		return false, fmt.Errorf("cloudflare %s DNS record failed", strings.ToLower(method))
+	}
+
+	return true, nil
 }
 
-func statusHandler(w http.ResponseWriter, status *status) {
-
-	status.mu.RLock()
-	defer status.mu.RUnlock()
-	sendJSONResponse(w, status, http.StatusOK)
+func statusHandler(w http.ResponseWriter, st *status) {
+	st.mu.RLock()
+	snapshot := struct {
+		LastUpdated time.Time `json:"last_updated"`
+		IPv4        string    `json:"ipv4"`
+		IPv6        string    `json:"ipv6"`
+		Status      string    `json:"status"`
+	}{
+		LastUpdated: st.LastUpdated,
+		IPv4:        st.IPv4,
+		IPv6:        st.IPv6,
+		Status:      st.Status,
+	}
+	st.mu.RUnlock()
+	sendJSONResponse(w, snapshot, http.StatusOK)
 }
 
-func rootHandler(w http.ResponseWriter, r *http.Request, config *config, status *status) {
-
+func rootHandler(w http.ResponseWriter, r *http.Request, cfg *config, st *status) {
 	if r.URL.Path != "/" {
 		log.Printf("Invalid path requested: %s", r.URL.Path)
 		http.NotFound(w, r)
 		return
 	}
 
-	// Parse query parameters
 	query := r.URL.Query()
-	request := request{
+	reqData := updateRequest{
 		AppKey: query.Get("key"),
-		IPv4:   query.Get("ipv4"),
-		IPv6:   query.Get("ipv6"),
+		IPv4:   strings.TrimSpace(query.Get("ipv4")),
+		IPv6:   strings.TrimSpace(query.Get("ipv6")),
 	}
 
-	// Log request details
 	var ips []string
-	if request.IPv4 != "" {
-		ips = append(ips, fmt.Sprintf("IPv4: %s", request.IPv4))
+	if reqData.IPv4 != "" {
+		ips = append(ips, fmt.Sprintf("IPv4: %s", reqData.IPv4))
 	}
-	if request.IPv6 != "" {
-		ips = append(ips, fmt.Sprintf("IPv6: %s", request.IPv6))
+	if reqData.IPv6 != "" {
+		ips = append(ips, fmt.Sprintf("IPv6: %s", reqData.IPv6))
 	}
 	log.Printf("Processing request from %s - %s", r.RemoteAddr, strings.Join(ips, ", "))
 
-	// First, validate the app key (no logging of key values)
-	if request.AppKey != config.appKey {
+	if subtle.ConstantTimeCompare([]byte(reqData.AppKey), []byte(cfg.appKey)) != 1 {
 		log.Printf("Error: Invalid application key from %s", r.RemoteAddr)
-		sendJSONResponse(w, reponse{Status: "error", Message: "Invalid application key"}, http.StatusUnauthorized)
+		sendJSONResponse(w, apiResponse{Status: "error", Message: "Invalid application key"}, http.StatusUnauthorized)
 		return
 	}
 
-	// Then validate IP addresses
-	if request.IPv4 == "" && request.IPv6 == "" {
+	if reqData.IPv4 == "" && reqData.IPv6 == "" {
 		log.Printf("Error: No IP addresses provided")
-		sendJSONResponse(w, reponse{Status: "error", Message: "At least one IP address (IPv4 or IPv6) is required"}, http.StatusBadRequest)
+		sendJSONResponse(w, apiResponse{Status: "error", Message: "At least one IP address (IPv4 or IPv6) is required"}, http.StatusBadRequest)
 		return
 	}
 
-	// Validate IPv4 if provided
-	if request.IPv4 != "" {
-		if ip := net.ParseIP(request.IPv4); ip == nil || ip.To4() == nil {
-			log.Printf("Error: Invalid IPv4 address provided: %s", request.IPv4)
-			sendJSONResponse(w, reponse{Status: "error", Message: "Invalid IPv4 address"}, http.StatusBadRequest)
+	if reqData.IPv4 != "" {
+		if ip := net.ParseIP(reqData.IPv4); ip == nil || ip.To4() == nil {
+			log.Printf("Error: Invalid IPv4 address provided: %s", reqData.IPv4)
+			sendJSONResponse(w, apiResponse{Status: "error", Message: "Invalid IPv4 address"}, http.StatusBadRequest)
 			return
 		}
 	}
 
-	// Validate IPv6 if provided
-	if request.IPv6 != "" {
-		if ip := net.ParseIP(request.IPv6); ip == nil || ip.To4() != nil {
-			log.Printf("Error: Invalid IPv6 address provided: %s", request.IPv6)
-			sendJSONResponse(w, reponse{Status: "error", Message: "Invalid IPv6 address"}, http.StatusBadRequest)
+	if reqData.IPv6 != "" {
+		if ip := net.ParseIP(reqData.IPv6); ip == nil || ip.To4() != nil {
+			log.Printf("Error: Invalid IPv6 address provided: %s", reqData.IPv6)
+			sendJSONResponse(w, apiResponse{Status: "error", Message: "Invalid IPv6 address"}, http.StatusBadRequest)
 			return
 		}
 	}
 
-	// All validation passed, update DNS records, track any errors
 	var updateErrors []string
+	var updatedIPv4, updatedIPv6 string
 
-	// Process updates
-	if request.IPv4 != "" {
-		if err := updateDNSRecord(config.apiKey, config.zoneID, config.record, request.IPv4, "A"); err != nil {
+	if reqData.IPv4 != "" {
+		if _, err := updateDNSRecord(r.Context(), cfg.apiKey, cfg.zoneID, cfg.record, reqData.IPv4, "A"); err != nil {
 			updateErrors = append(updateErrors, fmt.Sprintf("IPv4: %v", err))
+		} else {
+			updatedIPv4 = reqData.IPv4
 		}
 	}
 
-	if request.IPv6 != "" {
-		if err := updateDNSRecord(config.apiKey, config.zoneID, config.record, request.IPv6, "AAAA"); err != nil {
+	if reqData.IPv6 != "" {
+		if _, err := updateDNSRecord(r.Context(), cfg.apiKey, cfg.zoneID, cfg.record, reqData.IPv6, "AAAA"); err != nil {
 			updateErrors = append(updateErrors, fmt.Sprintf("IPv6: %v", err))
+		} else {
+			updatedIPv6 = reqData.IPv6
 		}
 	}
 
-	// check if errors occured and update status
 	if len(updateErrors) > 0 {
 		errMsg := fmt.Sprintf("Failed to update DNS records: %s", strings.Join(updateErrors, "; "))
 		log.Printf("Error: %s", errMsg)
-		status.Update(request.IPv4, request.IPv6, "error")
-		sendJSONResponse(w, reponse{Status: "error", Message: errMsg}, http.StatusInternalServerError)
+		st.Update(updatedIPv4, updatedIPv6, "error")
+		sendJSONResponse(w, apiResponse{Status: "error", Message: errMsg}, http.StatusInternalServerError)
 		return
 	}
 
-	// Update status with success
-	status.Update(request.IPv4, request.IPv6, "success") // Uses current time for successful updates
-	sendJSONResponse(w, reponse{
+	st.Update(updatedIPv4, updatedIPv6, "success")
+	sendJSONResponse(w, apiResponse{
 		Status:  "success",
-		Message: fmt.Sprintf("Updated DNS records - IPv4: %s, IPv6: %s", request.IPv4, request.IPv6),
+		Message: fmt.Sprintf("Updated DNS records - IPv4: %s, IPv6: %s", reqData.IPv4, reqData.IPv6),
 	}, http.StatusOK)
 }
 
-// send JSON response
-func sendJSONResponse(w http.ResponseWriter, response interface{}, statusCode int) {
-
+func sendJSONResponse(w http.ResponseWriter, payload any, statusCode int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(response)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 // get current DNS records for initial status, before any updates ran
-func getCurrentDNSRecords(apiKey, zoneID, recordName string) (string, string, error) {
+func getCurrentDNSRecords(ctx context.Context, apiKey, zoneID, recordName string) (string, string, error) {
+	endpoint := fmt.Sprintf("%s/zones/%s/dns_records?name=%s",
+		cfAPIBaseURL,
+		url.PathEscape(zoneID),
+		url.QueryEscape(recordName),
+	)
 
-	url := fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/dns_records?name=%s", zoneID, recordName)
-
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", "", err
 	}
-
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := cfHTTPClient.Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to list DNS records: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		return "", "", fmt.Errorf("list DNS records failed with status: %s", resp.Status)
+	}
+
 	var records cfDNSResponse
 	if err := json.NewDecoder(resp.Body).Decode(&records); err != nil {
 		return "", "", fmt.Errorf("failed to decode DNS response: %w", err)
+	}
+	if !records.Success {
+		return "", "", fmt.Errorf("cloudflare list DNS records failed")
 	}
 
 	var ipv4, ipv6 string
